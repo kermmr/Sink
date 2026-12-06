@@ -2,10 +2,22 @@ import { CalendarDate } from '@internationalized/date'
 import { describe, expect, it, vi } from 'vitest'
 import {
   createLinkFormInitialValues,
+  getInitialLinkAdvancedSections,
   getLinkUrlValidationError,
   normalizeLinkFormSubmitPayload,
 } from '../../app/utils/link-form'
-import { LINK_PASSWORD_MASK_PREFIX } from '../../shared/utils/link-password'
+import {
+  hashLinkPassword,
+  normalizeLinkPasswordForStorage,
+  verifyLinkPassword,
+} from '../../server/utils/link-password'
+import {
+  formatMaskedLinkPasswordPlaceholder,
+  LINK_PASSWORD_MASK_FALLBACK,
+  LINK_PASSWORD_MASK_PREFIX,
+  LINK_PASSWORD_NO_TAIL_MARKER,
+  maskLinkPassword,
+} from '../../shared/utils/link-password'
 
 vi.mock('#shared/utils/link-password', async () => import('../../shared/utils/link-password'))
 
@@ -47,6 +59,24 @@ describe('link form values', () => {
       { country: 'us', url: ' https://us.example.com ' },
       { country: 'CA', url: 'https://ca.example.com' },
     ])
+  })
+
+  it('expands advanced sections only for effective global-switch overrides and other set fields', () => {
+    expect(getInitialLinkAdvancedSections({})).toEqual([])
+    expect(getInitialLinkAdvancedSections({ redirectWithQuery: false, disableOg: false })).toEqual([])
+    expect(getInitialLinkAdvancedSections({ redirectWithQuery: true, disableOg: true }, { redirectWithQuery: true, disableOg: true })).toEqual([])
+
+    expect(getInitialLinkAdvancedSections({ redirectWithQuery: true })).toEqual(['link_settings'])
+    expect(getInitialLinkAdvancedSections({ redirectWithQuery: false }, { redirectWithQuery: true })).toEqual(['link_settings'])
+    expect(getInitialLinkAdvancedSections({ disableOg: true })).toEqual(['og'])
+    expect(getInitialLinkAdvancedSections({ disableOg: false }, { disableOg: true })).toEqual(['og'])
+
+    expect(getInitialLinkAdvancedSections({
+      title: 'Example',
+      apple: 'https://apps.apple.com/app/example',
+      cloaking: true,
+      geo: { US: 'https://us.example.com' },
+    })).toEqual(['og', 'device', 'link_settings', 'geo'])
   })
 })
 
@@ -184,5 +214,35 @@ describe('link form submit payload', () => {
     expect(normalizeLinkFormSubmitPayload(formValues({ domain: '' }), false).domain).toBeUndefined()
     expect(normalizeLinkFormSubmitPayload(formValues({ domain: '' }), true).domain).toBeUndefined()
     expect(normalizeLinkFormSubmitPayload(formValues({ domain: 'go.example.com' }), false).domain).toBe('go.example.com')
+  })
+})
+
+describe('link password masking and hashing', () => {
+  it('omits plaintext tail hints for passwords shorter than 6 characters', async () => {
+    expect(maskLinkPassword('989')).toBe(`${LINK_PASSWORD_MASK_PREFIX}${LINK_PASSWORD_MASK_FALLBACK}`)
+    expect(maskLinkPassword('12345')).toBe(`${LINK_PASSWORD_MASK_PREFIX}${LINK_PASSWORD_MASK_FALLBACK}`)
+    expect(formatMaskedLinkPasswordPlaceholder(maskLinkPassword('989'))).toBe(LINK_PASSWORD_MASK_FALLBACK)
+
+    const shortHash = await hashLinkPassword('989')
+    expect(shortHash.endsWith(`:${LINK_PASSWORD_NO_TAIL_MARKER}`)).toBe(true)
+    expect(maskLinkPassword(shortHash)).toBe(`${LINK_PASSWORD_MASK_PREFIX}${LINK_PASSWORD_MASK_FALLBACK}`)
+    await expect(verifyLinkPassword('989', shortHash)).resolves.toBe(true)
+    await expect(verifyLinkPassword('988', shortHash)).resolves.toBe(false)
+    await expect(normalizeLinkPasswordForStorage(shortHash)).resolves.toBe(shortHash)
+  })
+
+  it('retains 3-character tail hints in placeholders for passwords with at least 6 characters', async () => {
+    expect(maskLinkPassword('123456')).toBe(`${LINK_PASSWORD_MASK_PREFIX}•••456`)
+    expect(formatMaskedLinkPasswordPlaceholder(maskLinkPassword('123456'))).toBe('•••456')
+
+    const longHash = await hashLinkPassword('secret989')
+    expect(maskLinkPassword(longHash)).toBe(`${LINK_PASSWORD_MASK_PREFIX}•••989`)
+    expect(formatMaskedLinkPasswordPlaceholder(maskLinkPassword(longHash))).toBe('•••989')
+    await expect(verifyLinkPassword('secret989', longHash)).resolves.toBe(true)
+
+    // Hashes without a tail segment still verify cleanly.
+    const hashWithoutTail = longHash.split(':').slice(0, 5).join(':')
+    expect(maskLinkPassword(hashWithoutTail)).toBe(`${LINK_PASSWORD_MASK_PREFIX}${LINK_PASSWORD_MASK_FALLBACK}`)
+    await expect(verifyLinkPassword('secret989', hashWithoutTail)).resolves.toBe(true)
   })
 })
